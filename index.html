@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Neural Command Center</title>
+    <style>
+        :root { --neon-blue: #00f3ff; --neon-purple: #bd00ff; --neon-red: #ff0055; --bg: #020205; }
+        body { margin: 0; overflow: hidden; background: var(--bg); font-family: 'Courier New', monospace; }
+        canvas { display: block; mix-blend-mode: screen; }
+        #video-input { position: absolute; top: 0; left: 0; opacity: 0; pointer-events: none; }
+        
+        /* Cyberpunk HUD */
+        #hud {
+            position: absolute; top: 20px; left: 20px; color: var(--neon-blue);
+            pointer-events: none; user-select: none;
+            text-shadow: 0 0 8px var(--neon-blue);
+            background: rgba(0,0,0,0.4); padding: 20px; border: 1px solid rgba(0, 243, 255, 0.2);
+            border-radius: 4px;
+            z-index: 10;
+        }
+        h1 { margin: 0 0 15px 0; font-size: 1.2rem; text-transform: uppercase; letter-spacing: 3px; border-bottom: 2px solid var(--neon-purple); display: inline-block;}
+        .status-grid { display: grid; grid-template-columns: auto 1fr; gap: 8px; font-size: 0.85rem; }
+        .indicator { width: 12px; height: 12px; background: #333; border-radius: 50%; margin-right: 10px; transition: all 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275); border: 1px solid #555;}
+        .ind-active.blue { background: var(--neon-blue); box-shadow: 0 0 15px var(--neon-blue); border-color: #fff;}
+        .ind-active.purple { background: var(--neon-purple); box-shadow: 0 0 15px var(--neon-purple); border-color: #fff;}
+        .ind-active.red { background: var(--neon-red); box-shadow: 0 0 15px var(--neon-red); border-color: #fff;}
+        
+        #shape-display { margin-top: 20px; font-size: 1.5rem; color: white; text-align: center; text-shadow: 0 0 20px var(--neon-purple); }
+        #zoom-level { text-align: right; color: #aaa; }
+
+        #loading {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: var(--neon-blue); font-size: 1.5rem; letter-spacing: 5px; text-transform: uppercase;
+            animation: flicker 1.5s infinite alternate;
+            z-index: 20;
+            background: rgba(0,0,0,0.8);
+            padding: 20px;
+        }
+        @keyframes flicker { 0% { opacity: 0.3; } 100% { opacity: 1; text-shadow: 0 0 30px var(--neon-blue); } }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+</head>
+<body>
+
+    <div id="loading">Initializing Neural Link...</div>
+    <video id="video-input"></video>
+
+    <div id="hud">
+        <h1>System Status</h1>
+        <div class="status-grid">
+            <div class="indicator" id="ind-track"></div> <div>AI Hand Tracking</div>
+            <div class="indicator" id="ind-palm"></div> <div>Open Palm [Repel Force]</div>
+            <div class="indicator" id="ind-fist"></div> <div>Closed Fist [Gravity Well]</div>
+            <div class="indicator" id="ind-pinch"></div> <div>Pinch Quick Tap [Morph]</div>
+            <div class="indicator" id="ind-zoom"></div> <div>Hand Spread [Zoom: <span id="zoom-val">1.0x</span>]</div>
+        </div>
+        <div id="shape-display">System Ready</div>
+    </div>
+
+    <script type="x-shader/x-vertex" id="vertexShader">
+        uniform float uTime;
+        uniform float uMorphProgress;
+        uniform vec3 uHandPos;
+        uniform float uForceType; // 0=None, 1=Repel, -1=Attract
+        uniform float uScale;
+        uniform vec3 uBaseColor;
+
+        attribute vec3 positionTarget; 
+        attribute float aRandom;       
+        
+        varying vec3 vColor;
+        varying float vAlpha;
+
+        mat4 rotationMatrix(vec3 axis, float angle) {
+            axis = normalize(axis);
+            float s = sin(angle);
+            float c = cos(angle);
+            float oc = 1.0 - c;
+            return mat4(oc * axis.x * axis.x + c,           oc * axis.x * axis.y - axis.z * s,  oc * axis.z * axis.x + axis.y * s,  0.0,
+                        oc * axis.x * axis.y + axis.z * s,  oc * axis.y * axis.y + c,           oc * axis.y * axis.z - axis.x * s,  0.0,
+                        oc * axis.z * axis.x - axis.y * s,  oc * axis.y * axis.z + axis.x * s,  oc * axis.z * axis.z + c,           0.0,
+                        0.0,                                0.0,                                0.0,                                1.0);
+        }
+
+        void main() {
+            vec3 currentPos = mix(position, positionTarget, uMorphProgress);
+            currentPos *= uScale;
+
+            // Physics
+            float distToHand = distance(currentPos, uHandPos);
+            float radius = 15.0 * uScale; 
+            
+            if (distToHand < radius && uForceType != 0.0) {
+                vec3 dir = normalize(currentPos - uHandPos);
+                float force = (1.0 - distToHand / radius) * 8.0; 
+
+                if (uForceType > 0.0) {
+                    currentPos += dir * force; // Repel
+                } else {
+                    currentPos -= dir * force * 1.2; // Attract
+                    float swirlAngle = (1.0 - distToHand/radius) * 3.0;
+                    mat4 rot = rotationMatrix(vec3(0.0, 1.0, 0.0), swirlAngle);
+                    currentPos = (rot * vec4(currentPos - uHandPos, 1.0)).xyz + uHandPos;
+                }
+            }
+
+            // Noise
+            currentPos.x += sin(uTime * aRandom + currentPos.z * 0.1) * 0.2;
+            currentPos.y += cos(uTime * aRandom * 0.8 + currentPos.x * 0.1) * 0.2;
+            currentPos.z += sin(uTime * aRandom * 1.2 + currentPos.y * 0.1) * 0.2;
+
+            vec4 mvPosition = modelViewMatrix * vec4(currentPos, 1.0);
+            gl_Position = projectionMatrix * mvPosition;
+            gl_PointSize = (8.0 + aRandom * 4.0) * (30.0 / -mvPosition.z);
+
+            // Color
+            vec3 finalColor = uBaseColor;
+            if(uForceType > 0.0) finalColor = mix(finalColor, vec3(0.0, 1.0, 1.0), 0.5); 
+            if(uForceType < 0.0) finalColor = mix(finalColor, vec3(0.8, 0.0, 1.0), 0.6); 
+
+            vColor = finalColor;
+            vAlpha = smoothstep(60.0 * uScale, 40.0 * uScale, length(currentPos));
+        }
+    </script>
+
+    <script type="x-shader/x-fragment" id="fragmentShader">
+        varying vec3 vColor;
+        varying float vAlpha;
+        void main() {
+            vec2 centerCoord = gl_PointCoord - vec2(0.5);
+            float dist = length(centerCoord);
+            if (dist > 0.5) discard;
+            float glow = pow(1.0 - dist * 2.0, 2.5);
+            gl_FragColor = vec4(vColor, vAlpha * glow);
+        }
+    </script>
+
+    <script>
+        // 1. DEFINE VARIABLES FIRST (Prevents Reference Errors)
+        const hudElements = {
+            track: document.getElementById('ind-track'),
+            palm: document.getElementById('ind-palm'),
+            fist: document.getElementById('ind-fist'),
+            pinch: document.getElementById('ind-pinch'),
+            zoom: document.getElementById('ind-zoom'),
+            zoomVal: document.getElementById('zoom-val'),
+            shapeDisplay: document.getElementById('shape-display')
+        };
+        
+        const PARTICLE_COUNT = 32000;
+        const CAMERA_Z = 60;
+        const PINCH_COOLDOWN_MS = 1500;
+        let isMorphing = false;
+        let lastPinchTime = 0;
+        let currentShapeIdx = 0;
+        
+        // Palettes
+        const Palettes = {
+            neon: new THREE.Color(0x00f3ff),
+            love: new THREE.Color(0xff0055),
+            nature: new THREE.Color(0x33ff00),
+            gold: new THREE.Color(0xffaa00),
+            quantum: new THREE.Color(0xbd00ff)
+        };
+
+        // Shape Generators
+        const ShapeGenerator = {
+            sphere: (i) => {
+                const phi = Math.acos(-1 + (2 * i) / PARTICLE_COUNT);
+                const theta = Math.sqrt(PARTICLE_COUNT * Math.PI) * phi;
+                const r = 15;
+                return { x: r * Math.cos(theta) * Math.sin(phi), y: r * Math.sin(theta) * Math.sin(phi), z: r * Math.cos(phi) };
+            },
+            cube: (i) => { const s = 22; return { x: (Math.random()-0.5)*s, y: (Math.random()-0.5)*s, z: (Math.random()-0.5)*s }; },
+            galaxySpiral: (i) => {
+                const angle = (i / PARTICLE_COUNT) * Math.PI * 20;
+                const radius = (i / PARTICLE_COUNT) * 30;
+                const spiralOffset = Math.random() * 2;
+                return { x: Math.cos(angle) * radius + (Math.random()-0.5)*spiralOffset, y: (Math.random()-0.5) * (radius * 0.2), z: Math.sin(angle) * radius + (Math.random()-0.5)*spiralOffset };
+            },
+            atomicOrbital: (i) => {
+                const t = (i / PARTICLE_COUNT) * Math.PI * 2.0; const r = 18;
+                return { x: r * Math.sin(t * 3), y: r * Math.cos(t * 5), z: r * Math.sin(t * 7) };
+            },
+            heart: (i) => {
+                const t = (i / PARTICLE_COUNT) * Math.PI * 2.0; const scale = 1.2;
+                const x = 16 * Math.pow(Math.sin(t), 3);
+                const y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+                const z = (Math.random()-0.5) * 10 * Math.sin(t);
+                return { x: x*scale, y: y*scale, z: z*scale };
+            },
+            dnaHelix: (i) => {
+                 const t = (i / PARTICLE_COUNT) * Math.PI * 10; const radius = 8; const heightStrand = ((i / PARTICLE_COUNT) - 0.5) * 40;
+                 const strandOffset = (i % 2 === 0) ? 0 : Math.PI;
+                 return { x: radius * Math.cos(t + strandOffset), y: heightStrand, z: radius * Math.sin(t + strandOffset) };
+            },
+            torusKnot: (i) => {
+                const t = (i / PARTICLE_COUNT) * Math.PI * 2.0; const r = 10 * (2 + Math.sin(3 * t));
+                return { x: r * Math.cos(2 * t), y: r * Math.sin(2 * t), z: 10 * Math.cos(3 * t) };
+             },
+             pyramid: (i) => {
+                 const height = 25; const baseSize = 25; const level = Math.pow(i / PARTICLE_COUNT, 0.5);
+                 return { x: (Math.random()-0.5) * level * baseSize, y: (1.0 - level) * height - (height/2), z: (Math.random()-0.5) * level * baseSize };
+             },
+             ripplePlane: (i) => {
+                 const size = 35; const x = (Math.random() - 0.5) * size; const z = (Math.random() - 0.5) * size;
+                 return {x, y: Math.sin(Math.sqrt(x*x + z*z) * 0.5) * 3.0, z};
+             }
+        };
+
+        const ShapeSequence = [
+            { name: "NEURAL SPHERE", gen: ShapeGenerator.sphere, color: Palettes.neon },
+            { name: "QUANTUM HEART", gen: ShapeGenerator.heart, color: Palettes.love },
+            { name: "GALACTIC SPIRAL", gen: ShapeGenerator.galaxySpiral, color: Palettes.quantum },
+            { name: "DNA HELIX", gen: ShapeGenerator.dnaHelix, color: Palettes.nature },
+            { name: "DATA CUBE", gen: ShapeGenerator.cube, color: Palettes.neon },
+            { name: "TORUS KNOT", gen: ShapeGenerator.torusKnot, color: Palettes.gold },
+            { name: "ATOMIC ORBITAL", gen: ShapeGenerator.atomicOrbital, color: Palettes.quantum },
+            { name: "CYBER PYRAMID", gen: ShapeGenerator.pyramid, color: Palettes.love },
+            { name: "ENERGY RIPPLE", gen: ShapeGenerator.ripplePlane, color: Palettes.neon },
+        ];
+
+        // 2. HUD HELPER FUNCTION
+        function updateHudShape(name, morphing=false) {
+             const disp = hudElements.shapeDisplay;
+             disp.innerText = name;
+             if(morphing) {
+                 disp.style.color = 'var(--neon-red)';
+                 disp.innerText += " [MORPHING...]";
+             } else {
+                  const shapeData = ShapeSequence.find(s => s.name === name);
+                  const hex = '#' + shapeData.color.getHexString();
+                  disp.style.color = hex;
+                  disp.style.textShadow = `0 0 20px ${hex}`;
+             }
+        }
+
+        // 3. THREE.JS SETUP
+        const scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0x020205, 0.008);
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = CAMERA_Z;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance" });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); 
+        document.body.appendChild(renderer.domElement);
+
+        // 4. PARTICLES SETUP
+        const geometry = new THREE.BufferGeometry();
+        const positionsCurrent = new Float32Array(PARTICLE_COUNT * 3);
+        const positionsTarget = new Float32Array(PARTICLE_COUNT * 3);
+        const randoms = new Float32Array(PARTICLE_COUNT);
+
+        const initialShape = ShapeSequence[currentShapeIdx];
+        for(let i=0; i<PARTICLE_COUNT; i++) {
+            const p = initialShape.gen(i);
+            positionsCurrent[i*3] = p.x; positionsCurrent[i*3+1] = p.y; positionsCurrent[i*3+2] = p.z;
+            positionsTarget[i*3] = p.x; positionsTarget[i*3+1] = p.y; positionsTarget[i*3+2] = p.z;
+            randoms[i] = Math.random(); 
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positionsCurrent, 3));
+        geometry.setAttribute('positionTarget', new THREE.BufferAttribute(positionsTarget, 3));
+        geometry.setAttribute('aRandom', new THREE.BufferAttribute(randoms, 1));
+
+        const material = new THREE.ShaderMaterial({
+            vertexShader: document.getElementById('vertexShader').textContent,
+            fragmentShader: document.getElementById('fragmentShader').textContent,
+            uniforms: {
+                uTime: { value: 0 },
+                uMorphProgress: { value: 0 },
+                uHandPos: { value: new THREE.Vector3(0,0,0) },
+                uForceType: { value: 0 },
+                uScale: { value: 1.0 },
+                uBaseColor: { value: initialShape.color }
+            },
+            transparent: true, depthWrite: false, blending: THREE.AdditiveBlending
+        });
+
+        const particleSystem = new THREE.Points(geometry, material);
+        scene.add(particleSystem);
+        
+        // NOW IT IS SAFE TO CALL THIS
+        updateHudShape(initialShape.name);
+
+        // 5. MORPHING LOGIC
+        function triggerMorph() {
+            if(isMorphing) return;
+            isMorphing = true;
+            currentShapeIdx = (currentShapeIdx + 1) % ShapeSequence.length;
+            const nextShape = ShapeSequence[currentShapeIdx];
+            updateHudShape(nextShape.name, true);
+
+            const targetAttr = geometry.attributes.positionTarget;
+            for(let i=0; i<PARTICLE_COUNT; i++) {
+                const p = nextShape.gen(i);
+                targetAttr.array[i*3] = p.x; targetAttr.array[i*3+1] = p.y; targetAttr.array[i*3+2] = p.z;
+            }
+            targetAttr.needsUpdate = true;
+
+            let progress = 0;
+            const startTime = performance.now();
+            const duration = 1200; 
+
+            function morphStep(now) {
+                let elapsed = now - startTime;
+                progress = Math.min(elapsed / duration, 1.0);
+                const easedProgress = progress < 0.5 ? 2 * progress * progress : 1 - Math.pow(-2 * progress + 2, 2) / 2;
+                
+                material.uniforms.uMorphProgress.value = easedProgress;
+                material.uniforms.uBaseColor.value.lerp(nextShape.color, 0.05);
+
+                if(progress < 1.0) {
+                    requestAnimationFrame(morphStep);
+                } else {
+                    const currentAttr = geometry.attributes.position;
+                    for(let i=0; i<targetAttr.array.length; i++) currentAttr.array[i] = targetAttr.array[i];
+                    currentAttr.needsUpdate = true;
+                    material.uniforms.uMorphProgress.value = 0.0;
+                    isMorphing = false;
+                    updateHudShape(nextShape.name, false);
+                }
+            }
+            requestAnimationFrame(morphStep);
+        }
+
+        // 6. HAND TRACKING
+        const videoElement = document.getElementById('video-input');
+        let smoothedHandPos = new THREE.Vector3(0,0,0);
+        let smoothedScale = 1.0;
+
+        function onHandsResults(results) {
+            document.getElementById('loading').style.display = 'none';
+            
+            let forceType = 0; let targetScale = 1.0;
+            for(let key in hudElements) if(key.startsWith('ind')) hudElements[key].className = 'indicator';
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                hudElements.track.classList.add('ind-active', 'blue');
+                const lm = results.multiHandLandmarks[0];
+
+                const depthFactor = CAMERA_Z * 1.2; 
+                const targetX = (lm[9].x - 0.5) * -depthFactor * (window.innerWidth/window.innerHeight); 
+                const targetY = (lm[9].y - 0.5) * -depthFactor;
+                const targetZ = (lm[0].z - lm[9].z) * -80; 
+
+                smoothedHandPos.lerp(new THREE.Vector3(targetX, targetY, targetZ), 0.15);
+                material.uniforms.uHandPos.value.copy(smoothedHandPos);
+
+                const dist = (idx1, idx2) => Math.hypot(lm[idx1].x - lm[idx2].x, lm[idx1].y - lm[idx2].y);
+                const pinchDist = dist(4, 8);
+                const isPinching = pinchDist < 0.04; 
+
+                if (isPinching) {
+                    hudElements.pinch.classList.add('ind-active', 'red');
+                    const now = Date.now();
+                    if (now - lastPinchTime > PINCH_COOLDOWN_MS && !isMorphing) {
+                        triggerMorph();
+                        lastPinchTime = now;
+                    }
+                }
+
+                const fingersClosed = [8, 12, 16, 20].filter(tipIdx => dist(tipIdx, 0) < 0.18).length;
+                if (fingersClosed >= 3) {
+                    forceType = -1; hudElements.fist.classList.add('ind-active', 'purple');
+                } else if (fingersClosed <= 1 && !isPinching) {
+                    forceType = 1; hudElements.palm.classList.add('ind-active', 'blue');
+                }
+                
+                const spreadDist = dist(4, 20); 
+                const map = (val, iMin, iMax, oMin, oMax) => (val - iMin) * (oMax - oMin) / (iMax - iMin) + oMin;
+                targetScale = map(Math.max(0.1, Math.min(spreadDist, 0.5)), 0.1, 0.5, 0.6, 2.2);
+                hudElements.zoom.classList.add('ind-active', 'blue');
+            } else {
+                smoothedHandPos.lerp(new THREE.Vector3(0,0,0), 0.05);
+                material.uniforms.uHandPos.value.copy(smoothedHandPos);
+            }
+
+            material.uniforms.uForceType.value = forceType;
+            smoothedScale += (targetScale - smoothedScale) * 0.1; 
+            material.uniforms.uScale.value = smoothedScale;
+            hudElements.zoomVal.innerText = smoothedScale.toFixed(1) + 'x';
+        }
+
+        // 7. INITIALIZE AI
+        const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+        hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.6, minTrackingConfidence: 0.6 });
+        hands.onResults(onHandsResults);
+
+        const cameraFeed = new Camera(videoElement, {
+            onFrame: async () => { await hands.send({image: videoElement}); },
+            width: 640, height: 480
+        });
+        cameraFeed.start().catch(e => {
+             document.getElementById('loading').innerText = "CAMERA ERROR: " + e.message;
+             document.getElementById('loading').style.color = "red";
+        });
+
+        // 8. RENDER LOOP
+        const clock = new THREE.Clock();
+        function animate() {
+            requestAnimationFrame(animate);
+            const delta = clock.getDelta();
+            material.uniforms.uTime.value += delta;
+            particleSystem.rotation.y += delta * 0.05;
+            particleSystem.rotation.z += delta * 0.02;
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
